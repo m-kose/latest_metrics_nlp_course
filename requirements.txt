@@ -1,0 +1,3 @@
+ollama
+rouge-score
+sacrebleu

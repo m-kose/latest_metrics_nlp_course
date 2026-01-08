@@ -1,0 +1,21 @@
+# Heavy metrics (optional):
+# - installs torch/transformers-based metrics that will download model weights on first use
+# Approx download size:
+# - pip deps: ~0.3 GB (CPU torch) or ~2–3+ GB (CUDA torch) + ~0.1 GB others
+# - model weights (varies a lot):
+#   - HF (PyTorch) weights: ~1.4 GB (FacebookAI/roberta-large) + ~1.6 GB (bart-large-cnn)
+#   - Official BLEURT-20 checkpoint downloads separately and can be ~2+ GB
+
+-r requirements.txt
+
+torch
+transformers
+sentencepiece
+bert-score
+numpy
+
+# Official BLEURT (Google Research; TensorFlow-based). Needed for BLEURT-20 checkpoint names.
+tensorflow
+tf-slim
+# Use a zip URL so git is NOT required. Pinned to a commit for reproducibility.
+bleurt @ https://github.com/google-research/bleurt/archive/cebe7e6f996b40910cfaa520a63db47807e3bf5c.zip
