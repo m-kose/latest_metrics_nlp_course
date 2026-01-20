@@ -141,10 +141,47 @@ def load_done_keys(
 
             key = (model, run_tag, prompt_name)
             prev = done.get(key) or set()
-            if len(completed) > len(prev):
-                done[key] = completed
+            done[key] = prev.union(completed)
 
     return done
+
+
+def load_metrics_by_key(path: str) -> dict[tuple[str, str, str], dict]:
+    """
+    Returns a map: group_key -> merged metrics dict.
+
+    This merges metrics across multiple JSONL records for the same group, where later records
+    override earlier ones for the same metric name.
+    """
+    out: dict[tuple[str, str, str], dict] = {}
+    if not os.path.exists(path):
+        return out
+
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            model = str(rec.get("model") or "")
+            rec_run_tag = str(rec.get("run_tag") or "")
+            prompt_name = str(rec.get("prompt_name") or "")
+            if not model or not prompt_name:
+                continue
+
+            metrics_obj = rec.get("metrics") or {}
+            if not isinstance(metrics_obj, dict):
+                continue
+
+            key = (model, rec_run_tag, prompt_name)
+            prev = out.get(key)
+            if prev is None:
+                out[key] = dict(metrics_obj)
+            else:
+                for k, v in metrics_obj.items():
+                    prev[k] = v
+
+    return out
 
 
 def load_csv_keys(path: str) -> set[tuple[str, str, str]]:
@@ -174,6 +211,9 @@ def rebuild_csv_from_jsonl(jsonl_path: str, csv_path: str) -> int:
         "rouge1_f",
         "rouge2_f",
         "rougeL_f",
+        "rouge1_r",
+        "rouge2_r",
+        "rougeL_r",
         "bleu",
         "bertscore_f",
         "bleurt",
@@ -196,25 +236,37 @@ def rebuild_csv_from_jsonl(jsonl_path: str, csv_path: str) -> int:
             metrics_obj = rec.get("metrics") or {}
             n = rec.get("n") or ""
 
-            row = {
-                "model": model,
-                "run_tag": rec_run_tag,
-                "prompt_name": prompt_name,
-                "n": n,
-                "rouge1_f": "",
-                "rouge2_f": "",
-                "rougeL_f": "",
-                "bleu": "",
-                "bertscore_f": "",
-                "bleurt": "",
-                "bartscore": "",
-            }
+            key = (model, rec_run_tag, prompt_name)
+            row = rows_by_key.get(key)
+            if row is None:
+                row = {
+                    "model": model,
+                    "run_tag": rec_run_tag,
+                    "prompt_name": prompt_name,
+                    "n": n,
+                    "rouge1_f": "",
+                    "rouge2_f": "",
+                    "rougeL_f": "",
+                    "rouge1_r": "",
+                    "rouge2_r": "",
+                    "rougeL_r": "",
+                    "bleu": "",
+                    "bertscore_f": "",
+                    "bleurt": "",
+                    "bartscore": "",
+                }
+                rows_by_key[key] = row
+            else:
+                row["n"] = n
 
             rouge = (metrics_obj.get("rouge") or {}) if isinstance(metrics_obj, dict) else {}
             if isinstance(rouge, dict) and rouge.get("available"):
                 row["rouge1_f"] = rouge.get("rouge1", {}).get("f", "")
                 row["rouge2_f"] = rouge.get("rouge2", {}).get("f", "")
                 row["rougeL_f"] = rouge.get("rougeL", {}).get("f", "")
+                row["rouge1_r"] = rouge.get("rouge1", {}).get("r", "")
+                row["rouge2_r"] = rouge.get("rouge2", {}).get("r", "")
+                row["rougeL_r"] = rouge.get("rougeL", {}).get("r", "")
 
             bleu = (metrics_obj.get("bleu") or {}) if isinstance(metrics_obj, dict) else {}
             if isinstance(bleu, dict) and bleu.get("available"):
@@ -231,8 +283,6 @@ def rebuild_csv_from_jsonl(jsonl_path: str, csv_path: str) -> int:
             bartscore = (metrics_obj.get("bartscore") or {}) if isinstance(metrics_obj, dict) else {}
             if isinstance(bartscore, dict) and bartscore.get("available"):
                 row["bartscore"] = bartscore.get("score", "")
-
-            rows_by_key[(model, rec_run_tag, prompt_name)] = row
 
     with open(csv_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=csv_columns)
@@ -327,13 +377,51 @@ def compute_bertscore(preds: list[str], refs: list[str], model_type: str) -> dic
 def compute_bleurt(
     preds: list[str], refs: list[str], model_id: str, device: str, hf_verbosity: str
 ) -> dict:
-    model_id = (model_id or "").strip()
-    if not model_id:
+    raw_id = (model_id or "").strip()
+    if not raw_id:
         return {"available": False, "reason": "bleurt checkpoint not set"}
 
-    # Official BLEURT checkpoints (e.g., "BLEURT-20") are not a Transformers model id.
-    # Prefer the official Google Research implementation when the checkpoint name is used.
-    if "/" not in model_id:
+    # Resolve official BLEURT names like "BLEURT-20" to a local checkpoint directory
+    # (downloaded via download_metric_models.py).
+    resolved_id = raw_id
+    if "/" not in raw_id and not os.path.exists(raw_id):
+        candidate = os.path.join("bleurt_ckpts", raw_id)
+        if os.path.exists(candidate):
+            resolved_id = candidate
+
+    def looks_like_official_bleurt_dir(path: str) -> bool:
+        return os.path.isdir(path) and os.path.exists(os.path.join(path, "saved_model.pb"))
+
+    is_official_name = "/" not in raw_id and not os.path.exists(raw_id)
+    is_official_path = looks_like_official_bleurt_dir(resolved_id)
+
+    if is_official_name and not is_official_path:
+        # Auto-download official checkpoints into bleurt_ckpts/ on demand so a single
+        # run of run_metrics.py can initialize everything.
+        try:
+            from download_metric_models import _ensure_official_bleurt_checkpoint
+        except Exception as e:
+            return {
+                "available": False,
+                "reason": f"cannot auto-download BLEURT checkpoint ({type(e).__name__}); run download_metric_models.py",
+            }
+
+        try:
+            print(
+                f"[download] bleurt (official) checkpoint '{raw_id}' missing; downloading to bleurt_ckpts/ ...",
+                flush=True,
+            )
+            ckpt_dir = _ensure_official_bleurt_checkpoint(raw_id)
+            resolved_id = str(ckpt_dir)
+            is_official_path = looks_like_official_bleurt_dir(resolved_id)
+        except Exception as e:
+            return {
+                "available": False,
+                "reason": f"failed to download official BLEURT checkpoint '{raw_id}': {type(e).__name__}",
+            }
+
+    # Official BLEURT checkpoints are TensorFlow SavedModels on disk, not Transformers ids.
+    if is_official_path or is_official_name:
         try:
             from bleurt import score as bleurt_score
         except Exception as e:
@@ -345,17 +433,44 @@ def compute_bleurt(
                 ),
             }
 
-        scorer = _BLEURT_OFFICIAL_CACHE.get(model_id)
-        if scorer is None:
-            # Passing "BLEURT-20" (or other official names) triggers the library's built-in
-            # checkpoint download logic.
-            scorer = bleurt_score.BleurtScorer(model_id)
-            _BLEURT_OFFICIAL_CACHE[model_id] = scorer
+        # If the user passed an official name (e.g. "BLEURT-20") but the checkpoint
+        # directory is missing, fail with a clear hint instead of an AssertionError.
+        if not is_official_path:
+            hint = raw_id if raw_id else resolved_id
+            return {
+                "available": False,
+                "reason": (
+                    f"official BLEURT checkpoint not found locally: {hint}. "
+                    "Run: python download_metric_models.py --bleurt-checkpoint BLEURT-20 "
+                    "or pass a checkpoint directory path."
+                ),
+            }
 
-        scores = scorer(references=refs, candidates=preds)
+        cache_key = resolved_id
+        scorer = _BLEURT_OFFICIAL_CACHE.get(cache_key)
+        if scorer is None:
+            try:
+                scorer = bleurt_score.BleurtScorer(resolved_id)
+            except Exception as e:
+                return {
+                    "available": False,
+                    "reason": f"failed to load official BLEURT checkpoint: {type(e).__name__}",
+                }
+            _BLEURT_OFFICIAL_CACHE[cache_key] = scorer
+
+        if hasattr(scorer, "score"):
+            scores = scorer.score(references=refs, candidates=preds)
+        elif callable(scorer):
+            scores = scorer(references=refs, candidates=preds)
+        else:
+            return {
+                "available": False,
+                "reason": "BLEURT scorer has no .score() and is not callable (unexpected BLEURT version)",
+            }
         return {
             "available": True,
-            "checkpoint": model_id,
+            "checkpoint": raw_id,
+            "path": resolved_id,
             "impl": "google-research/bleurt",
             "score": float(_mean([float(x) for x in scores])),
         }
@@ -369,23 +484,23 @@ def compute_bleurt(
             "reason": f"bleurt deps not available (torch/transformers): {type(e).__name__}",
         }
 
-    key = (model_id, device)
+    key = (resolved_id, device)
     if key in _BLEURT_CACHE:
         tok, model = _BLEURT_CACHE[key]
     else:
         cached = _hf_model_cached(
-            model_id,
+            resolved_id,
             required_any_groups=[
                 ["config.json"],
                 ["tokenizer.json", "vocab.txt"],
                 ["model.safetensors", "pytorch_model.bin"],
             ],
         )
-        set_hf_verbosity(hf_verbosity, model_id=model_id, cached=cached)
+        set_hf_verbosity(hf_verbosity, model_id=resolved_id, cached=cached)
         if not cached:
-            print(f"[download] bleurt model '{model_id}' on {device} (may download)", flush=True)
-        tok = AutoTokenizer.from_pretrained(model_id)
-        model = AutoModelForSequenceClassification.from_pretrained(model_id)
+            print(f"[download] bleurt model '{resolved_id}' on {device} (may download)", flush=True)
+        tok = AutoTokenizer.from_pretrained(resolved_id)
+        model = AutoModelForSequenceClassification.from_pretrained(resolved_id)
         model.eval()
         model.to(device)
         _BLEURT_CACHE[key] = (tok, model)
@@ -411,7 +526,7 @@ def compute_bleurt(
                 batch_scores = logits.detach().cpu().mean(dim=1).tolist()
             scores.extend(float(x) for x in batch_scores)
 
-    return {"available": True, "model_id": model_id, "device": device, "score": float(_mean(scores))}
+    return {"available": True, "model_id": resolved_id, "device": device, "score": float(_mean(scores))}
 
 
 def compute_bartscore(
@@ -552,7 +667,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--bertscore-model",
-        default=os.environ.get("BERTSCORE_MODEL", "FacebookAI/roberta-large"),
+        default=os.environ.get("BERTSCORE_MODEL", "roberta-large"),
         help="Only used if bertscore is enabled.",
     )
     parser.add_argument(
@@ -607,8 +722,10 @@ def main() -> int:
 
     done_by_key: dict[tuple[str, str, str], set[str]] = {}
     fully_done_keys: set[tuple[str, str, str]] = set()
+    prev_metrics_by_key: dict[tuple[str, str, str], dict] = {}
     if args.resume and os.path.exists(args.out):
         done_by_key = load_done_keys(args.out, required_metrics=metrics)
+        prev_metrics_by_key = load_metrics_by_key(args.out)
         for k, completed in done_by_key.items():
             if metrics.issubset(completed):
                 fully_done_keys.add(k)
@@ -633,6 +750,9 @@ def main() -> int:
         "rouge1_f",
         "rouge2_f",
         "rougeL_f",
+        "rouge1_r",
+        "rouge2_r",
+        "rougeL_r",
         "bleu",
         "bertscore_f",
         "bleurt",
@@ -684,6 +804,10 @@ def main() -> int:
                 "n": len(preds),
                 "metrics": {},
             }
+            if args.resume:
+                prev_metrics = prev_metrics_by_key.get(key)
+                if isinstance(prev_metrics, dict) and prev_metrics:
+                    result["metrics"] = dict(prev_metrics)
 
             for metric_idx, metric_name in enumerate(metrics_order, start=1):
                 if args.resume and metric_name in already_done_metrics:
@@ -776,6 +900,9 @@ def main() -> int:
                 "rouge1_f": "",
                 "rouge2_f": "",
                 "rougeL_f": "",
+                "rouge1_r": "",
+                "rouge2_r": "",
+                "rougeL_r": "",
                 "bleu": "",
                 "bertscore_f": "",
                 "bleurt": "",
@@ -787,6 +914,9 @@ def main() -> int:
                 row["rouge1_f"] = rouge.get("rouge1", {}).get("f", "")
                 row["rouge2_f"] = rouge.get("rouge2", {}).get("f", "")
                 row["rougeL_f"] = rouge.get("rougeL", {}).get("f", "")
+                row["rouge1_r"] = rouge.get("rouge1", {}).get("r", "")
+                row["rouge2_r"] = rouge.get("rouge2", {}).get("r", "")
+                row["rougeL_r"] = rouge.get("rougeL", {}).get("r", "")
 
             bleu = result["metrics"].get("bleu") or {}
             if bleu.get("available"):

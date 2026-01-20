@@ -3,7 +3,7 @@
 # Approx download size:
 # - pip deps: ~0.3 GB (CPU torch) or ~2–3+ GB (CUDA torch) + ~0.1 GB others
 # - model weights (varies a lot):
-#   - HF (PyTorch) weights: ~1.4 GB (FacebookAI/roberta-large) + ~1.6 GB (bart-large-cnn)
+#   - HF (PyTorch) weights: ~1.4 GB (roberta-large) + ~1.6 GB (bart-large-cnn)
 #   - Official BLEURT-20 checkpoint downloads separately and can be ~2+ GB
 
 -r requirements.txt

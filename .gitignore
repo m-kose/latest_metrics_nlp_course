@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+
+# Local datasets / generations
+generations*.jsonl
+
+# Metric outputs
+metrics*.jsonl
+metrics*.csv
+
+# Large model checkpoints / caches
+bleurt_ckpts/
+
